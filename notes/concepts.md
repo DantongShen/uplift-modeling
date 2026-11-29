@@ -78,7 +78,9 @@ This assumption is what makes RCT data so powerful for causal inference. You can
 
 In observational data, `T ⊥ X` does not hold. Users with certain features are more likely to receive treatment (e.g. sicker patients are more likely to get a drug, high-intent users are more likely to see a retargeting ad). Propensity score methods try to recover a version of this assumption by conditioning: `T ⊥ Y(0), Y(1) | X`, meaning treatment is independent of potential outcomes given observed covariates. This is the unconfoundedness (or ignorability) assumption, and it requires that all confounders are observed, which is a strong and untestable claim.
 
-For this project, `T ⊥ X` holds by design. The Criteo dataset was built from RCTs so the assumption is satisfied without any correction.
+For this project, `T ⊥ X` holds by design to a close approximation. The Criteo dataset was built from RCTs, and v2 subsampled every advertiser test to the same 85% treatment ratio so that test membership could not leak into treatment.
+
+**Unverified check from the calibration rerun (likely an artifact, not used anywhere).** A LightGBM propensity model trained on the 12 features (train split) scored AUC 0.509 on the test split, and inverse propensity weighting gave an ATE of 0.0076, against the naive 0.0103. That result is not credible as it stands: 0.0076 lies outside the naive 95% CI [0.0094, 0.0112], which should not happen in a randomized experiment, and a propensity AUC of 0.509 is far too weak to move the estimate that much. The Criteo v2 data was resampled to a common 85% treatment ratio per test, and the paper's C2ST found no dependence between treatment and features (p = 0.137). Treat `T ⊥ X` as holding. To revisit the question, check: the propensity model's holdout AUC and its calibration, that the weights use out of sample propensities and are not extreme, and standardized mean differences for each feature between arms.
 
 ### Incrementality tests
 
@@ -122,7 +124,62 @@ CATE(x) = g(x) · τ_c(x) + (1 - g(x)) · τ_t(x)
 ```
 where `g(x) = P(T=1 | X=x)`. In RCT data this is a constant (~0.85 for the Criteo dataset).
 
-The key advantage over T-Learner is that Stage 2 allows each group's model to borrow information from the other group when computing pseudo-effects, making better use of all available data. The uplift scores operate on a different scale from T-Learner (not constrained as calibrated probabilities) so the two methods cannot be compared by score values alone. Ranking quality via the Qini curve is the proper comparison.
+The key advantage over T-Learner is that Stage 2 allows each group's model to borrow information from the other group when computing pseudo-effects, making better use of all available data. In this project that advantage did not materialize once the outcome models were calibrated. With about 840K control users in training, the T-Learner's control model is not data starved, and the two learners tie on ranking (Qini AUC 0.0899 vs 0.0862; paired bootstrap difference +0.0037, 95% CI [−0.0037, +0.0108], which includes zero). Both produce CATE estimates on the same probability difference scale, and both are close to calibrated by decile (Σz² 21.5 for T and 19.5 for X against about 10 expected under perfect calibration, versus thousands before the fix; see methodology note 11 and notebook 08). An earlier run with `is_unbalance=True` gave X-Learner scores averaging 0.117 against an ATE of 0.0103. That inflation came from the reweighted outcome models feeding Stage 2, not from the effect regressor being unconstrained.
+
+### Why no class reweighting for uplift models (even when visits are rare)
+
+**What "true probability" means.** Picture 1,000 users who share exactly the same feature values x. If 50 of them visit, then P(visit | x) = 50 / 1,000 = 5%. That is the true probability for that type of user. A calibrated model, shown x, should output 0.05.
+
+**What `is_unbalance=True` does to that.** It tells LightGBM to count every visitor about w times, with w ≈ (non-visitors / visitors) ≈ 20 here. The 50 visitors now weigh as much as 1,000 users, against 950 non-visitors, so the model sees a "visit share" of 1,000 / 1,950 ≈ 0.51 and outputs 0.51. In general:
+
+```
+p' = w·p / (1 − p + w·p)
+
+true p    →  output with w = 20
+0.01      →  0.17
+0.05      →  0.51
+0.20      →  0.83
+```
+
+The model is not making a mistake. It is estimating exactly what the weighted loss asks for, which is the true odds multiplied by w, not the probability.
+
+**Why that breaks uplift.** Uplift subtracts two such outputs, and each arm gets its own w from its own class ratio (treatment visits ≈ 4.9% → w ≈ 20; control ≈ 3.8% → w ≈ 25). Two user types with the same true uplift of +0.01:
+
+```
+               true treated  true control  model treated  model control  model uplift
+User type A    6%            5%            0.561          0.568          −0.007
+User type B    2%            1%            0.290          0.202          +0.088
+```
+
+Same true effect, opposite signs in the model. The distortion depends on the baseline rate and differs by arm, so ranking breaks, not just scale.
+
+**Why plain log loss is enough.** The default objective (log loss) is a proper scoring rule: it is minimized exactly at the true probability, however rare the event. Rarity only hurts when there are few positives in absolute terms (hundreds), and the cure then is more data or stronger regularization, not reweighting. This project has about 260K training visits overall and about 32K in the control arm alone.
+
+**Why people reweight anyway.** For yes/no classification at a 0.5 threshold, a rare class model can predict "no" for everyone. Reweighting moves the decision boundary. Lowering the threshold on calibrated probabilities does the same thing, so reweighting is never needed when the output is used as a number (subtracted, summed, multiplied by a price). If negatives are downsampled for speed, map predictions back with `p = p' / (p' + w(1 − p'))`, as in ad click prediction practice (He et al., 2014, Facebook).
+
+**What the sources say.**
+- Künzel et al. (2019) define the base learners as conditional expectations, `μ0(x) = E[Y(0) | X = x]` and `μ1(x) = E[Y(1) | X = x]`. For a binary outcome that expectation is the probability, so a reweighted classifier does not estimate what the method assumes. The paper does not discuss class imbalance or calibration for binary outcomes; "unbalanced" there always means treatment group sizes.
+- `causalml` (0.16.0) `BaseXClassifier.fit` builds the Stage 2 pseudo-effects straight from `predict_proba` (`d_c = μ̂1(x) − Y`, `d_t = Y − μ̂0(x)`) with no calibration step, then `predict` returns `p·τ̂c(x) + (1 − p)·τ̂t(x)`. With an inflated `μ̂1` and p = 0.85 on `τ̂c`, inflated outcome models inflate the final CATE directly.
+- Diemert et al. (2021) treat label imbalance only as a dataset property (it is why they recommend visits over conversions) and use plain logistic regressions for their uplift baselines. They never reweight classes.
+
+### When does the X-Learner beat the T-Learner, and when not
+
+The T-Learner estimates uplift as the difference of two separately trained outcome models. Its weakness: each model makes its own errors, and the subtraction keeps both. The X-Learner instead uses each group's outcome model to impute the missing counterfactual for the other group, then fits a model directly to the resulting individual effects.
+
+**X-Learner tends to win when:**
+
+1. **One group is small in absolute terms.** Example: 2,000 control users and 200,000 treated. The T-Learner's control model is noisy, and that noise goes straight into every uplift score. The X-Learner leans on the large group's model to impute outcomes, so the small group's noise matters less. Künzel et al.: "particularly effective when the number of units in one treatment group (usually the control group) is much larger than in the other."
+2. **The effect is simpler than the outcomes.** Example: visit probability depends on all 12 features in complicated ways, but the ad adds a flat +1 point for everyone. The T-Learner must learn two complicated surfaces, and their errors do not cancel, so it reports fake heterogeneity. The X-Learner's effect model only has to learn the simple +1 pattern. Künzel et al.: "when the CATE function has a simpler form than those of the underlying response functions."
+
+**T-Learner matches or wins when:**
+
+1. **Both groups are large.** With enough data in each arm, neither model is data starved and the X-Learner's borrowing adds little. The theoretical advantage is about convergence rates and shows up mainly when the small group is small in absolute terms.
+2. **The effect is complex and the two outcome surfaces differ a lot.** Example: the ad works through completely different user traits than ordinary visiting does. Imputing one group's counterfactual with the other group's model then transfers that model's errors into the pseudo-effects. Künzel et al.: "if the treatment effect is very complicated, and there are no common trends in μ0 and μ1, then the T-learner performs especially well."
+3. **Simplicity matters.** Two models instead of four, fewer hyperparameters, and easier to explain.
+
+Künzel et al. summarize: "neither learner is uniformly the best, but the X-learner is never the worst."
+
+**This project:** the control arm is 15% but still about 840K training users, so case 1 for the X-Learner does not apply. After calibration the two learners tie (Qini AUC 0.0899 vs 0.0862, overlapping CIs), which fits the "both groups large" case. Neither learner was tuned; a fair comparison would tune both with the same budget on a validation split.
 
 ---
 
@@ -234,7 +291,7 @@ Bootstrap resampling draws repeated samples with replacement from the observed d
 
 ### When the bootstrap distribution is normal
 
-By the Central Limit Theorem (CLT), the sampling distribution of statistics that aggregate many observations (sums, means, areas under curves) converges to normal as sample size grows. Qini AUC is essentially an area under a rank-ordered cumulative sum, close enough to a mean-like aggregation that the normal approximation holds well with large samples (279K rows here). The bootstrap distribution of Qini AUC should look like a roughly symmetric bell curve.
+By the Central Limit Theorem (CLT), the sampling distribution of statistics that aggregate many observations (sums, means, areas under curves) converges to normal as sample size grows. Qini AUC is essentially an area under a rank-ordered cumulative sum, close enough to a mean-like aggregation that the normal approximation holds well with large samples (~1.4M test rows here). The bootstrap distribution of Qini AUC should look like a roughly symmetric bell curve.
 
 ### When normality does not apply
 
@@ -335,7 +392,14 @@ It ranges from 0 (identical distributions) to 1 (perfectly separated, no overlap
 
 To compute it, sort all values across both groups and walk through them. At each value x, compute what fraction of group A and group B fall at or below x. The KS statistic is the largest gap you find anywhere along that walk.
 
-Used in this project to rank features by how well they separate persuadables from low-uplift users. f8 and f2 scored ~0.999 (near-perfect separation). f11 scored 0.05 (barely separable). A large sample size makes p-values effectively zero for all features, so the statistic magnitude is what matters for ranking, not the p-value.
+**History in this project (removed).** KS was once used to rank features by how well they separate persuadables (top 10% by predicted uplift) from low uplift users (bottom 10%), and to set the feature removal order in notebook 07. It was removed from notebooks 05 and 07 on 2026-11-28 for two reasons:
+
+1. **Circular.** The groups are cut on the model's own scores, so KS measures which features drive the model, not which features carry uplift. f8 and f2 scored about 0.999 by construction. See `methodology.md`, section 4.
+2. **Unstable.** The feature ranking changed after the calibration fix (`is_unbalance=False`), so it described a model artifact rather than the data.
+
+Feature value is now judged only by ablation against real labels (Qini on the test set), with random removal orders. The old KS results are kept in `notebooks/legacy_unbalanced/` and `notebooks/pre_ks_removal/`.
+
+The general point still applies: with a large sample, KS p-values are effectively zero for every feature, so only the statistic's size is informative.
 
 ---
 
@@ -346,7 +410,7 @@ Used in this project to rank features by how well they separate persuadables fro
 ```
 IDFA era: user-level tracking, precise attribution and targeting
     ↓
-2021, ATT launches (iOS 14.5): users can refuse tracking; 70-85% do
+2021, ATT launches (iOS 14.5): users can refuse tracking; roughly 70-85% do (industry estimates)
     ↓
 SKAN becomes the default: aggregated data, coarsened conversion values,
 privacy thresholds, delayed postbacks
@@ -357,7 +421,7 @@ privacy thresholds, delayed postbacks
 
 **IDFA (Identifier for Advertisers)**: a unique per-device advertising ID from Apple that enabled cross-app tracking of the same user, the basis of user-level attribution.
 
-**ATT (App Tracking Transparency)**: the permission prompt introduced in iOS 14.5. An app must obtain explicit user consent before reading the IDFA. Current opt-in rates are only ~15-30%, meaning 70-85% of iOS users are invisible to advertisers.
+**ATT (App Tracking Transparency)**: the permission prompt introduced in iOS 14.5. An app must obtain explicit user consent before reading the IDFA. Opt-in rates are commonly reported at roughly 15-30% (industry estimates that vary by app category and source, not measured in this project), meaning most iOS users are invisible to advertisers.
 
 **SKAN** is the aggregated measurement scheme built for that 70-85% who opted out.
 
